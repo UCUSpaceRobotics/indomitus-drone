@@ -19,6 +19,7 @@
   - [2.1 Option A — Refined Search Pattern: Closed-Loop `LOCAL_POSITION_NED` Bounded to `search_radius_m`](#21-option-a--refined-search-pattern-closed-loop-local_position_ned-bounded-to-search_radius_m)
   - [2.2 Option B — Searchless Static Arena Scan: Uncropped High-Resolution Capture Below 4 m](#22-option-b--searchless-static-arena-scan-uncropped-high-resolution-capture-below-4-m)
   - [2.3 Precision Landing Stability: IMU Roll/Pitch Tilt Compensation](#23-precision-landing-stability-imu-rollpitch-tilt-compensation)
+  - [2.4 Unified Web Ground Control Station (GCS)](#24-unified-web-ground-control-station-gcs)
 - [Part III — Prioritized Implementation Roadmap](#part-iii--prioritized-implementation-roadmap)
 
 ---
@@ -230,6 +231,67 @@ Eliminate the multi-waypoint search pattern altogether by trading frame rate for
 
 ---
 
+### 2.4 Unified Web Ground Control Station (GCS)
+
+#### Overview & Purpose
+Currently, operating the drone requires juggling **3 separate SSH terminals** plus a basic read-only MJPEG page (`scripts/vision_web_streamer.py` on port `5000`) that shows only the camera feed and marker offset without drone telemetry, node health, probe scoring data, or mission controls.
+
+To streamline competition operations (15-minute setup + 30-minute window for 3 autonomous runs), `vision_web_streamer.py` should be replaced by a **Unified Web Ground Control Station** (`FastAPI` + `WebSockets` + browser dashboard). This interface will serve as a single operator cockpit providing:
+- **Live Computer Vision Video Feed:** Low-latency camera stream with projected 3D ArUco pose overlays and target offsets.
+- **Life-Critical Telemetry Monitoring:** Real-time display of altitude, battery voltage & percentage, flight mode, armed state, EKF health, local `(x, y)` coordinates, and safety LED state.
+- **ROS 2 & Simulink Node Health:** Live heartbeat/FPS indicators and start/restart controls for `erc_vision_node`, `erc_mission_node`, and the Python flight bridge.
+- **Competition Arena & Probe Scoring Map:** Live 2D grid (`A1–F6`) tracking drone trajectory, marker positions, and detected probe sectors ready to report to the jury.
+- **Mission Control & Preflight Parameter Tuning:** Safety-interlocked mission commands (`Start`, `Hold / Loiter`, `Emergency Land`, `Reset for Next Attempt`) and an editor for `config/mission_params.yaml` without touching SSH.
+- **Telemetry-Enriched Live & Downloadable Logs:** Real-time console output that includes altitude, battery level, flight mode, and position alongside state/vision events, saved automatically and downloadable from the browser.
+
+#### Proposed Layout & UI Components
+
+```text
+┌────────────────────────────────────────────────────────────────────────────────────┐
+│ 🟢 PIXHAWK: OK │ 🟢 VISION: 15.0 FPS │ 🟢 SUPERVISOR: OK │ ALT: 2.18m │ 🔋 15.8V (82%) │
+│ MODE: GUIDED   │ ARMED: YES          │ EKF: HEALTHY      │ LED: 🔴 AUTO             │
+├───────────────────────────────────┬───────────────────────────┬────────────────────┤
+│                                   │    ARENA & PROBE MAP      │   MISSION CONTROL  │
+│      LIVE CV CAMERA STREAM        │     A   B   C   D   E   F │                    │
+│         (/dev/video11)            │  1  .   .   .   .   .   . │  State: SEARCH (2) │
+│                                   │  2  .  [P1] .   .   .   . │  Timer: 00:42      │
+│   + ArUco 102 Bounding Box        │  3  .   . (101) ✈   .   . │  WP:    5 / 21     │
+│   + Projected 3D Pose Axes        │  4  .   .   . [102] .   . │                    │
+│   + Offset: X=+0.14m, Y=-0.05m    │  5  .   .   .   .  [P2] . │  [ ▶ START RUN  ]  │
+│   + Distance (Z): 2.16m           │  6  .   .   .   .   .   . │  [ ⏸ HOLD/LOITER]  │
+│                                   │                           │  [ 🛬 LAND NOW  ]  │
+│                                   │  Probes Found: B2, E5     │  [ 🔄 RESET RUN ]  │
+├───────────────────────────────────┴───────────────────────────┴────────────────────┤
+│ LIVE TELEMETRY & EVENT LOGS                                    [Filter: ALL ▼]     │
+│ [14:05:12.1] [STATE] TAKEOFF -> SEARCH | Alt=2.15m | Mode=GUIDED | Batt=15.9V(84%) │
+│ [14:05:13.0] [TELEM] Alt=2.18m | Pos=(+1.02,-0.05)m | EKF=OK | Armed=Y | 15.8V(82%)│
+│ [14:05:19.4] [PROBE] New probe in sector B2 (+0.85,-1.20)m | Alt=2.17m | 15.8V     │
+├────────────────────────────────────────────────────────────────────────────────────┤
+│ [Nodes: Vision ⟳ | Supervisor ⟳ | Bridge ⟳]   [⚙ Edit Params]   [⬇ Download Logs]  │
+└────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+**Detailed Breakdown of What Needs to Be Built:**
+1. **Top Vital-Signs & Readiness Bar:**
+   - Displays life-critical telemetry at all times (**Altitude**, **Battery Voltage & %**, **Flight Mode**, **Armed state**, **EKF3 health**, **LED state**) with color-coded warning/critical thresholds (e.g., flashing yellow/red on low battery or EKF glitch) plus live FPS/heartbeat badges for the vision and Simulink nodes.
+2. **Left Panel — Live CV Camera HUD (`/dev/video11`):**
+   - Streams annotated MJPEG frames (compressed only while at least one client is connected) showing optical-center crosshairs, projected 3D marker axes using calibrated intrinsics, detected marker ID (`101` / `102`), and `[tx, ty, tz]` offset in meters.
+3. **Center Panel — 2D Competition Arena & Probe Grid (`A1–F6`):**
+   - Renders an interactive `6 × 6 m` top-down canvas with column/row labels (`A–F`, `1–6`), the `3.0 m` target search circle, and the `8.0 m` geofence boundary.
+   - Plots the drone's real-time `(pos_x_m, pos_y_m)` position, yaw heading arrow, search waypoint trail, takeoff pad (`101`), landing target (`102`), and **detected probe sectors** with a clear summary list for jury reporting.
+4. **Right Panel — Mission Control & State Stepper:**
+   - Visual state progression (`IDLE → TAKEOFF → SEARCH → DESCEND → COMPLETE`) with elapsed state timer and waypoint counter.
+   - Operator command buttons with **safety interlocks**:
+     - `▶ Start Run`: Enabled only when disarmed and all preflight checks (Pixhawk link, EKF health, node heartbeats, battery threshold) pass.
+     - `⏸ Hold / Loiter`: Immediately switches flight mode to `LOITER` to pause autonomous motion in place.
+     - `🛬 Land Now`: High-visibility emergency button that immediately commands `LAND` and latches safety abort.
+     - `🔄 Reset Run`: Enabled only when disarmed on the ground; resets state and probe accumulators for the next competition attempt without restarting processes via SSH.
+5. **Bottom Panel — Telemetry-Enriched Live Console, Node Supervisor & Config Drawer:**
+   - **Live scrolling log feed** streamed over WebSockets where both periodic `[TELEM]` lines (1–2 Hz) and `[STATE]` / `[VISION]` / `[PIXHAWK]` event lines explicitly include **altitude, battery voltage & percentage, flight mode, armed flag, EKF status, and `(x, y)` coordinates**, filterable by severity/module.
+   - **Footer toolbar** with 1-click process controls (start/stop/restart vision, Simulink supervisor, and Python bridge), a modal editor for `config/mission_params.yaml` (editable only while disarmed), and a download button for the run's `.log` transcript and `.csv` flight blackbox.
+
+---
+
 ## Part III — Prioritized Implementation Roadmap
 
 Execute these changes in order on dedicated feature branches after merging the current baseline into `main`:
@@ -250,5 +312,7 @@ Execute these changes in order on dedicated feature branches after merging the c
    Replace hijacked `Pose` / `Float64MultiArray` payloads with named ROS 2 messages supporting multi-marker + multi-probe detections per frame, and wrap the 3-terminal startup into one non-root `ros2 launch` workflow.
 8. **Rebuild Unit Test Suite & CI (`pytest` + `ruff`) *(Medium)*:**
    Update `test_simulink_state_machine.py` and `test_dummy_publisher.py` to match the real ROS 2 contracts and run automated checks on every pull request.
-9. **Benchmark Next-Gen Search & Precision Landing Strategies *(Future R&D)*:**
-   Add roll/pitch tilt compensation to `LANDING_TARGET`, then flight-test **Option B (Uncropped high-res static hover scan below 4 m)** against **Option A (Closed-loop `LOCAL_POSITION_NED` bounded search)** to pick the fastest, most reliable competition strategy.
+9. **Build Unified Web Ground Control Station (`FastAPI` + `WebSockets`) *(Medium–High)*:**
+   Replace `vision_web_streamer.py` and the manual 3-terminal SSH workflow with a single web cockpit providing annotated CV video, live vital-signs telemetry, the `A1–F6` probe grid map, safety-interlocked mission/node controls, YAML parameter editing, and telemetry-enriched live/downloadable logs.
+10. **Benchmark Next-Gen Search & Precision Landing Strategies *(Future R&D)*:**
+    Add roll/pitch tilt compensation to `LANDING_TARGET`, then flight-test **Option B (Uncropped high-res static hover scan below 4 m)** against **Option A (Closed-loop `LOCAL_POSITION_NED` bounded search)** to pick the fastest, most reliable competition strategy.
