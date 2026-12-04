@@ -145,10 +145,7 @@ class MissionController:
         print("[STATE] MissionController initialized - single mission run.")
         print(f"[STATE] Starting in {self.state.value}")
         self._update_led_indicator()
-        
-        self._mission_innitialized = False
-        
-        
+        self._geofence_breached = False
 
     # ==================================================================
     # Public API
@@ -175,9 +172,6 @@ class MissionController:
         # Check if pilot intervened on RC or Pixhawk entered failsafe (e.g. Battery Failsafe LAND/RTL).
         if self._check_external_override_or_failsafe():
             self._publish_telemetry_to_simulink(manual_override=True)
-            return
-        if self._mission_innitialized == False:
-            self._publish_telemetry_to_simulink(manual_override=False)
             return
 
         # Safety: emergency land if drone drifts too far from origin.
@@ -246,6 +240,8 @@ class MissionController:
             return
 
         target_state = SIMULINK_STATE_MAP.get(sim_state_int)
+        if self._geofence_breached and target_state != FlightState.COMPLETE:
+            return
         if target_state != self.state:
             if target_state is None:
                 print(f"[STATE] [SIMULINK COMMAND] No map to Simulink state or no state change: {self.state.value} (Simulink={sim_state_int})")
@@ -298,15 +294,7 @@ class MissionController:
             return False
 
         mode = self.telem.get("mode", "UNKNOWN")
-        
-        if self._mission_innitialized == False:
-            if mode == "GUIDED":
-                self._mission_innitialized = True
-                print("[STATE] Mission initialized — Simulink commanded GUIDED mode.")
-            else:
-                print(f"[STATE] Waiting for Simulink to command GUIDED mode. Current mode: {mode}")
-                return False
-        
+
         # Ignore invalid/GCS mode strings rather than falsely triggering an override
         if mode.startswith("Mode(") or mode == "UNKNOWN":
             return False
@@ -365,6 +353,7 @@ class MissionController:
                 f"[STATE] [GEOFENCE BREACH] {distance:.2f}m from origin "
                 f"(limit: {self.MAX_DISTANCE_FROM_ORIGIN_M}m). Emergency BRAKE -> LAND."
             )
+            self._geofence_breached = True
             self._send("set_mode", mode="BRAKE")
             self._send("set_mode", mode="LAND")
             self._transition_to(FlightState.DESCEND)
@@ -439,10 +428,14 @@ class MissionController:
                 self._takeoff_cmd_time = time.time()
 
         elif self._takeoff_phase == 3:
-            # Phase 3: Wait 1 second for GUIDED mode, then send takeoff.
-            if time.time() - self._takeoff_cmd_time >= 1.0:
+            # Phase 3: Wait for Pixhawk telemetry to confirm GUIDED mode, then send takeoff.
+            if self.telem.get("mode") == "GUIDED":
                 self._send("takeoff", altitude=self.takeoff_alt)
                 self._takeoff_phase = 4
+            elif time.time() - self._takeoff_cmd_time >= 2.0:
+                print("[STATE] GUIDED mode not confirmed, retrying...")
+                self._send("set_mode", mode="GUIDED")
+                self._takeoff_cmd_time = time.time()
 
         elif self._takeoff_phase == 4:
             # Phase 4: Actively climbing.

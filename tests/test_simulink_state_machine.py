@@ -119,6 +119,80 @@ class TestSimulinkStateMachine(unittest.TestCase):
         self.mission.update()
         self.assertEqual(self.mission.state, FlightState.COMPLETE)
 
+    def test_idle_to_takeoff_without_deadlock(self):
+        self.telem_q.put({
+            "pos_x_m": 0.0,
+            "pos_y_m": 0.0,
+            "pos_z_m": 0.0,
+            "armed": False,
+            "ekf_healthy": True,
+            "connected": True,
+            "mode": "STABILIZE",
+        })
+        self.vision.simulink_state = 1
+        self.mission.update()
+        self.assertEqual(self.mission.state, FlightState.TAKEOFF)
+
+    def test_takeoff_phase3_waits_for_guided_without_false_override(self):
+        self.mission.state = FlightState.TAKEOFF
+        self.mission._takeoff_phase = 3
+        self.mission._takeoff_cmd_time = 0.0
+        # Telemetry still reports LOITER before GUIDED switch completes
+        self.telem_q.put({
+            "pos_x_m": 0.0,
+            "pos_y_m": 0.0,
+            "pos_z_m": 0.0,
+            "armed": True,
+            "ekf_healthy": True,
+            "connected": True,
+            "mode": "LOITER",
+        })
+        self.vision.simulink_state = 1
+        self.mission.update()
+        self.assertEqual(self.mission.state, FlightState.TAKEOFF)
+        self.assertEqual(self.mission._takeoff_phase, 3)
+
+        # Once Pixhawk confirms GUIDED, Phase 3 sends takeoff and enters Phase 4
+        self.telem_q.put({
+            "pos_x_m": 0.0,
+            "pos_y_m": 0.0,
+            "pos_z_m": 0.0,
+            "armed": True,
+            "ekf_healthy": True,
+            "connected": True,
+            "mode": "GUIDED",
+        })
+        self.mission.update()
+        self.assertEqual(self.mission._takeoff_phase, 4)
+
+    def test_geofence_latches_against_stale_simulink_search(self):
+        self.mission.state = FlightState.SEARCH
+        self.vision.simulink_state = 2
+        self.telem_q.put({
+            "pos_x_m": 6.0,
+            "pos_y_m": 6.0,
+            "pos_z_m": -1.5,
+            "armed": True,
+            "ekf_healthy": True,
+            "connected": True,
+            "mode": "GUIDED",
+        })
+        self.mission.update()
+        self.assertEqual(self.mission.state, FlightState.DESCEND)
+
+        # Next tick: Simulink still reports SEARCH (2), must remain in DESCEND
+        self.telem_q.put({
+            "pos_x_m": 6.0,
+            "pos_y_m": 6.0,
+            "pos_z_m": -1.2,
+            "armed": True,
+            "ekf_healthy": True,
+            "connected": True,
+            "mode": "LAND",
+        })
+        self.mission.update()
+        self.assertEqual(self.mission.state, FlightState.DESCEND)
+
 
 if __name__ == "__main__":
     unittest.main()
